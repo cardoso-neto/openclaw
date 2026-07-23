@@ -9,7 +9,6 @@ import { reportChannelRoomJoin } from "openclaw/plugin-sdk/channel-join-intro-ru
 import { mutateConfigFile } from "openclaw/plugin-sdk/config-mutation";
 import { readRuntimeConfig as getRuntimeConfig } from "openclaw/plugin-sdk/runtime-config-snapshot";
 import { danger, logVerbose, warn } from "openclaw/plugin-sdk/runtime-env";
-import { enqueueRoutedSystemEvent } from "openclaw/plugin-sdk/system-event-runtime";
 import { resolveTelegramAccount } from "./accounts.js";
 import { normalizeAllowFrom } from "./bot-access.js";
 import type { TelegramHandlerAuthorization } from "./bot-handlers.inbound-authorization.js";
@@ -24,11 +23,8 @@ import {
   isTelegramSpooledReplayUpdate,
   recordTelegramMessageProcessingResult,
 } from "./bot-processing-outcome.js";
-import { resolveTelegramBotHasTopicsEnabled, resolveTelegramThreadSpec } from "./bot/helpers.js";
-import {
-  applyTelegramTargetSession,
-  resolveTelegramConversationRoute,
-} from "./conversation-route.js";
+import { resolveTelegramThreadSpec } from "./bot/helpers.js";
+import { resolveTelegramConversationRoute } from "./conversation-route.js";
 import { evaluateTelegramGroupPolicyAccess } from "./group-access.js";
 import { migrateTelegramGroupConfig } from "./group-migration.js";
 import { getPreparedTelegramPollAnswer } from "./poll-answer-context.js";
@@ -51,6 +47,10 @@ function isNotificationReaction(reaction: ReactionType): reaction is TelegramNot
 
 function reactionKey(reaction: TelegramNotificationReaction): string {
   return reaction.type === "emoji" ? reaction.emoji : `custom_emoji:${reaction.custom_emoji_id}`;
+}
+
+function reactionLabel(reaction: TelegramNotificationReaction): string {
+  return reaction.type === "emoji" ? reaction.emoji : `custom emoji ${reaction.custom_emoji_id}`;
 }
 
 type CreateTelegramEventBindingsOptions = {
@@ -246,14 +246,23 @@ export function createTelegramEventBindings({
           return;
         }
 
-        // Detect additions before topic recovery so no-op reactions avoid cache work and warnings.
-        const oldReactions = new Set(
-          reaction.old_reaction.filter(isNotificationReaction).map(reactionKey),
+        const oldReactions = new Map(
+          reaction.old_reaction
+            .filter(isNotificationReaction)
+            .map((item) => [reactionKey(item), item]),
         );
-        const addedReactions = reaction.new_reaction
-          .filter(isNotificationReaction)
-          .filter((item) => !oldReactions.has(reactionKey(item)));
-        if (addedReactions.length === 0) {
+        const newReactions = new Map(
+          reaction.new_reaction
+            .filter(isNotificationReaction)
+            .map((item) => [reactionKey(item), item]),
+        );
+        const added = [...newReactions.values()].filter(
+          (item) => !oldReactions.has(reactionKey(item)),
+        );
+        const removed = [...oldReactions.values()].filter(
+          (item) => !newReactions.has(reactionKey(item)),
+        );
+        if (added.length === 0 && removed.length === 0) {
           return;
         }
 
@@ -299,31 +308,6 @@ export function createTelegramEventBindings({
           return;
         }
 
-        const conversationRoute = await resolveTelegramConversationRoute({
-          cfg: eventAuthContext.cfg,
-          accountId,
-          chatId,
-          isGroup,
-          threadSpec: recoveredThreadSpec ?? eventAuthContext.threadSpec,
-          senderId,
-          topicAgentId: eventAuthContext.topicConfig?.agentId,
-        });
-        let { route } = conversationRoute;
-        if (recoveredThreadSpec?.scope === "dm") {
-          route = applyTelegramTargetSession({
-            cfg: eventAuthContext.cfg,
-            route,
-            bindingMode: conversationRoute.bindingMode,
-            chatId,
-            isGroup,
-            senderId,
-            dmThreadId: recoveredThreadSpec.id,
-            // Like messages, a cached topic message proves topics before a stale getMe does.
-            botHasTopicsEnabled:
-              cached?.isTopicMessage === true || resolveTelegramBotHasTopicsEnabled(ctx.me),
-          });
-        }
-
         const senderName = user
           ? [user.first_name, user.last_name].filter(Boolean).join(" ").trim() || user.username
           : undefined;
@@ -333,16 +317,42 @@ export function createTelegramEventBindings({
             ? `${senderName} (${senderUsernameLabel})`
             : senderName || senderUsernameLabel) || (user?.id ? `id:${user.id}` : "unknown");
 
-        for (const addedReaction of addedReactions) {
-          const emoji =
-            addedReaction.type === "emoji"
-              ? addedReaction.emoji
-              : `custom emoji ${addedReaction.custom_emoji_id}`;
-          const text = `Telegram reaction added: ${emoji} by ${senderLabel} on msg ${messageId}`;
-          enqueueRoutedSystemEvent(text, route, {
-            contextKey: `telegram:reaction:add:${chatId}:${messageId}:${user?.id ?? "anon"}:${reactionKey(addedReaction)}`,
-          });
-        }
+        const changes = [
+          ...(added.length ? [`added ${added.map(reactionLabel).join(" ")}`] : []),
+          ...(removed.length ? [`removed ${removed.map(reactionLabel).join(" ")}`] : []),
+        ];
+        const threadSpec = eventAuthContext.threadSpec;
+        const messageThreadId =
+          threadSpec.scope === "forum" || threadSpec.scope === "dm" ? threadSpec.id : undefined;
+        const syntheticMessage = buildSyntheticTextMessage({
+          base: {
+            message_id: messageId,
+            date: reaction.date,
+            chat: reaction.chat,
+            ...(messageThreadId === undefined ? {} : { message_thread_id: messageThreadId }),
+            ...(threadSpec.scope === "forum" || cached?.isTopicMessage === true
+              ? { is_topic_message: true }
+              : {}),
+          },
+          from: user,
+          text: `[Emoji reaction update: ${changes.join("; ")} by ${senderLabel} on message ${messageId}]`,
+        });
+        const result = await processMessageWithReplyChain({
+          ctx: buildSyntheticContext(ctx, syntheticMessage),
+          msg: syntheticMessage,
+          allMedia: [],
+          storeAllowFrom: eventAuthContext.storeAllowFrom,
+          options: {
+            forceWasMentioned: true,
+            threadSpec,
+            channelIngressResolvers: [eventAuthContext.channelIngress],
+            messageIdOverride:
+              typeof ctx.update.update_id === "number"
+                ? String(ctx.update.update_id)
+                : `reaction:${messageId}:${user?.id ?? "anon"}`,
+          },
+        });
+        recordTelegramMessageProcessingResult(result);
       } catch (err) {
         runtime.error?.(danger(`telegram reaction handler failed: ${String(err)}`));
         throw err;
