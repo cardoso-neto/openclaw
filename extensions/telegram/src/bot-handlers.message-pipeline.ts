@@ -342,7 +342,9 @@ export function createTelegramMessagePipeline({
       const replyChainNodes = await buildReplyChainForMessage(params.msg);
       const isGroupConversation =
         params.msg.chat.type === "group" || params.msg.chat.type === "supergroup";
-      const scopedThreadId = resolveTelegramMessageThreadSpec(params.msg).id;
+      const scopedThreadId = (
+        params.options.threadSpec ?? resolveTelegramMessageThreadSpec(params.msg)
+      ).id;
       const { groupConfig, topicConfig } = resolveTelegramScopedGroupConfig(
         runtimeTelegramCfg,
         params.msg.chat.id,

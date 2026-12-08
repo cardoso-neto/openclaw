@@ -8,12 +8,6 @@ import {
 } from "openclaw/plugin-sdk/runtime-config-snapshot";
 import { getChildLogger } from "openclaw/plugin-sdk/runtime-env";
 import * as runtimeEnv from "openclaw/plugin-sdk/runtime-env";
-import {
-  registerSessionBindingAdapter,
-  testing as sessionBindingTesting,
-} from "openclaw/plugin-sdk/session-binding-runtime";
-import { peekSystemEventEntries } from "openclaw/plugin-sdk/system-event-runtime";
-import { resetSystemEventsForTest } from "openclaw/plugin-sdk/test-fixtures";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTelegramEventBindings } from "./bot-handlers.event-bindings.js";
 import { createTelegramHandlerAuthorization } from "./bot-handlers.inbound-authorization.js";
@@ -24,9 +18,6 @@ import { resolveTelegramScopedGroupConfig } from "./group-config-helpers.js";
 import { setTelegramRuntime } from "./runtime.js";
 
 const FIRE_EMOJI = "\u{1F525}";
-const { enqueueRoutedSystemEvent: enqueueActualSystemEvent } = await vi.importActual<
-  typeof import("openclaw/plugin-sdk/system-event-runtime")
->("openclaw/plugin-sdk/system-event-runtime");
 const FORUM_CHAT_ID = -1005678;
 const FORUM_TOPIC_ID = 77;
 const REACTED_MESSAGE_ID = 100;
@@ -34,19 +25,16 @@ const REACTED_MESSAGE_ID = 100;
 type ReactionHandler = (ctx: Record<string, unknown>) => Promise<void>;
 type TelegramConfig = NonNullable<NonNullable<OpenClawConfig["channels"]>["telegram"]>;
 
-const { enqueueRoutedSystemEvent, wasSentByBotMock } = vi.hoisted(() => ({
-  enqueueRoutedSystemEvent: vi.fn(),
+const { wasSentByBotMock } = vi.hoisted(() => ({
   wasSentByBotMock: vi.fn<() => boolean | Promise<boolean>>(),
-}));
-vi.mock("openclaw/plugin-sdk/system-event-runtime", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("openclaw/plugin-sdk/system-event-runtime")>()),
-  enqueueRoutedSystemEvent,
 }));
 vi.mock("./sent-message-cache.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./sent-message-cache.js")>()),
   wasSentByBot: async () => await wasSentByBotMock(),
 }));
 const runtimeLog = vi.fn();
+const processMessageWithReplyChain =
+  vi.fn<TelegramMessagePipeline["processMessageWithReplyChain"]>();
 const resolveCachedMessageThreadSpec = vi.fn<
   TelegramMessagePipeline["resolveCachedMessageThreadSpec"]
 >(async () => undefined);
@@ -128,8 +116,7 @@ function registerHandler(
     params,
     message: {
       resolveCachedMessageThreadSpec,
-      processMessageWithReplyChain:
-        vi.fn<TelegramMessagePipeline["processMessageWithReplyChain"]>(),
+      processMessageWithReplyChain,
     },
     authorization: createTelegramHandlerAuthorization(params),
   }).registerReaction();
@@ -147,8 +134,12 @@ function forumReactionContext(overrides?: {
   isForum?: boolean;
   isDirectMessages?: boolean;
   chatType?: string;
+  updateId?: number;
 }) {
   return {
+    update: { update_id: overrides?.updateId ?? 900 },
+    me: { id: 999, username: "openclaw_bot" },
+    getFile: async () => ({}),
     messageReaction: {
       chat: {
         id: overrides?.chatType === "private" ? 5678 : FORUM_CHAT_ID,
@@ -157,6 +148,7 @@ function forumReactionContext(overrides?: {
         ...(overrides?.isDirectMessages ? { is_direct_messages: true } : {}),
       },
       message_id: REACTED_MESSAGE_ID,
+      date: 1736380800,
       user: overrides?.user ?? { id: 10, first_name: "Bob", username: "bob_user" },
       old_reaction: (overrides?.oldReaction ?? []).map(emojiReaction),
       new_reaction: (overrides?.newReaction ?? [FIRE_EMOJI]).map(emojiReaction),
@@ -173,8 +165,6 @@ function privateReaction(overrides?: Parameters<typeof forumReactionContext>[0])
 }
 
 const privateTopicReaction = () => privateReaction({ user: { id: 5678, first_name: "Bob" } });
-const privateTopicEvent = () =>
-  expect.objectContaining({ text: `Telegram reaction added: ${FIRE_EMOJI} by Bob on msg 100` });
 function cacheThread(scope: "forum" | "direct-messages" | "dm", isTopicMessage = false) {
   resolveCachedMessageThreadSpec.mockResolvedValue({
     threadSpec: { scope, id: FORUM_TOPIC_ID },
@@ -182,52 +172,43 @@ function cacheThread(scope: "forum" | "direct-messages" | "dm", isTopicMessage =
   });
 }
 
-function reactionEvent(emoji = FIRE_EMOJI, chatId?: number) {
-  return expect.objectContaining({
-    text: `Telegram reaction added: ${emoji} by Bob (@bob_user) on msg 100`,
-    ...(chatId === undefined
-      ? {}
-      : { contextKey: `telegram:reaction:add:${chatId}:100:10:${emoji}` }),
-  });
-}
-
-function expectRoutedTo(...parts: string[]) {
-  expect(enqueueRoutedSystemEvent).toHaveBeenCalledTimes(1);
-  const sessionKey = String(enqueueRoutedSystemEvent.mock.calls[0]?.[1]?.sessionKey);
-  for (const part of parts) {
-    expect(sessionKey).toContain(part);
-  }
+function dispatchedTurn() {
+  expect(processMessageWithReplyChain).toHaveBeenCalledTimes(1);
+  return processMessageWithReplyChain.mock.calls[0]![0];
 }
 
 describe("registerTelegramReactionHandler forum topic recovery", () => {
   beforeEach(() => {
     setTelegramRuntime(createPluginRuntimeMock());
-    resetSystemEventsForTest();
-    sessionBindingTesting.resetSessionBindingAdaptersForTests();
-    enqueueRoutedSystemEvent.mockReset();
+    processMessageWithReplyChain.mockReset().mockResolvedValue({ kind: "completed" });
     runtimeLog.mockClear();
     resolveCachedMessageThreadSpec.mockReset().mockResolvedValue(undefined);
   });
 
   afterEach(() => {
-    resetSystemEventsForTest();
-    sessionBindingTesting.resetSessionBindingAdaptersForTests();
     clearRuntimeConfigSnapshot();
     vi.restoreAllMocks();
   });
 
-  it("keeps reaction content in the system event, not verbose diagnostics", async () => {
+  it("puts the reaction in the agent turn and leaves verbose diagnostics free of user content", async () => {
     const log = vi.spyOn(runtimeEnv, "logVerbose").mockImplementation(() => {});
-    enqueueRoutedSystemEvent.mockImplementation(enqueueActualSystemEvent);
     await registerHandler(buildTelegramConfig())(privateReaction());
-    expect(peekSystemEventEntries("agent:main:main")[0]?.text).toContain(FIRE_EMOJI);
+    const turn = dispatchedTurn();
+    expect(turn.msg.text).toBe(
+      `[Emoji reaction update: added ${FIRE_EMOJI} by Bob (@bob_user) on message 100]`,
+    );
+    expect(turn.options).toMatchObject({
+      forceWasMentioned: true,
+      messageIdOverride: "900",
+      channelIngressResolvers: [expect.any(Function)],
+    });
     const diagnostics = log.mock.calls.map(([line]) => line).join("\n");
     expect(diagnostics).not.toContain("Bob");
     expect(diagnostics).not.toContain(FIRE_EMOJI);
   });
 
   it.each(["private", "supergroup"] as const)(
-    "authorizes %s reaction senders before queueing distinct additions",
+    "authorizes %s reaction senders before dispatching the complete reaction change",
     async (chatType) => {
       const cfg = buildTelegramConfig({
         dmPolicy: "allowlist",
@@ -236,58 +217,52 @@ describe("registerTelegramReactionHandler forum topic recovery", () => {
         groupAllowFrom: ["10"],
         groups: undefined,
       });
-      enqueueRoutedSystemEvent.mockImplementation(enqueueActualSystemEvent);
       const handler = registerHandler(cfg);
       const context = (overrides?: Parameters<typeof forumReactionContext>[0]) =>
         forumReactionContext({ isForum: false, chatType, ...overrides });
-      const sessionKey =
-        chatType === "private" ? "agent:main:main" : "agent:main:telegram:group:-1005678";
       await handler(context({ user: { id: 11, first_name: "Denied" } }));
-      expect(peekSystemEventEntries(sessionKey)).toEqual([]);
+      expect(processMessageWithReplyChain).not.toHaveBeenCalled();
       await handler(
         context({
           oldReaction: [FIRE_EMOJI],
-          newReaction: [FIRE_EMOJI, "\u{1F44D}", "\u{1F389}"],
+          newReaction: ["\u{1F44D}", "\u{1F389}"],
         }),
       );
-      expect(peekSystemEventEntries(sessionKey)).toEqual(
-        ["\u{1F44D}", "\u{1F389}"].map((emoji) =>
-          reactionEvent(emoji, chatType === "private" ? 5678 : FORUM_CHAT_ID),
-        ),
+      expect(dispatchedTurn().msg.text).toBe(
+        `[Emoji reaction update: added \u{1F44D} \u{1F389}; removed ${FIRE_EMOJI} by Bob (@bob_user) on message 100]`,
       );
     },
   );
 
   it("keeps default own, off, and all notification modes distinct", async () => {
-    enqueueRoutedSystemEvent.mockImplementation(enqueueActualSystemEvent);
     const cfg = makeTelegramConfig({ dmPolicy: "open", allowFrom: ["*"] });
     const context = privateReaction();
     for (const [mode, sentByBot, expected] of [
-      [undefined, false, []],
-      [undefined, true, [reactionEvent()]],
-      ["off", true, []],
-      ["all", false, [reactionEvent()]],
+      [undefined, false, 0],
+      [undefined, true, 1],
+      ["off", true, 0],
+      ["all", false, 1],
     ] as const) {
       cfg.channels!.telegram!.reactionNotifications = mode;
       await registerHandler(cfg, () => sentByBot)(context);
-      expect(peekSystemEventEntries("agent:main:main")).toEqual(expected);
-      resetSystemEventsForTest();
+      expect(processMessageWithReplyChain).toHaveBeenCalledTimes(expected);
+      processMessageWithReplyChain.mockClear();
     }
   });
 
-  it("does not queue bot actors, unchanged reactions, or removals", async () => {
-    enqueueRoutedSystemEvent.mockImplementation(enqueueActualSystemEvent);
+  it("ignores bot actors and unchanged reactions, and dispatches removals", async () => {
     const handler = registerHandler(buildTelegramConfig());
     await handler(privateReaction({ user: { id: 10, first_name: "Bot", is_bot: true } }));
-    for (const newReaction of [[FIRE_EMOJI], []]) {
-      await handler(privateReaction({ oldReaction: [FIRE_EMOJI], newReaction }));
-    }
-    expect(peekSystemEventEntries("agent:main:main")).toEqual([]);
+    await handler(privateReaction({ oldReaction: [FIRE_EMOJI] }));
+    expect(processMessageWithReplyChain).not.toHaveBeenCalled();
+    await handler(privateReaction({ oldReaction: [FIRE_EMOJI], newReaction: [] }));
+    expect(dispatchedTurn().msg.text).toBe(
+      `[Emoji reaction update: removed ${FIRE_EMOJI} by Bob (@bob_user) on message 100]`,
+    );
   });
 
-  it("delivers distinct custom reactions to the recovered topic owner", async () => {
+  it("dispatches custom emoji and ignores paid reactions in a recovered topic", async () => {
     cacheThread("forum");
-    enqueueRoutedSystemEvent.mockImplementation(enqueueActualSystemEvent);
     const handler = registerHandler(
       buildTelegramConfig({ topics: { [FORUM_TOPIC_ID]: { agentId: "topicbot" } } }),
     );
@@ -301,67 +276,40 @@ describe("registerTelegramReactionHandler forum topic recovery", () => {
         new_reaction: [custom, { type: "paid" }],
       },
     };
-    await handler(update);
-    await handler(update);
     await handler({
       ...update,
       messageReaction: { ...update.messageReaction, old_reaction: [custom] },
     });
-    expect(peekSystemEventEntries("agent:topicbot:telegram:group:-1005678:topic:77")).toEqual([
-      expect.objectContaining({
-        text: "Telegram reaction added: custom emoji 5368324170671202286 by Bob (@bob_user) on msg 100",
-        contextKey: "telegram:reaction:add:-1005678:100:10:custom_emoji:5368324170671202286",
-      }),
-    ]);
-    expect(peekSystemEventEntries("agent:main:telegram:group:-1005678:topic:77")).toEqual([]);
-    expect(enqueueRoutedSystemEvent).toHaveBeenCalledTimes(2);
+    expect(processMessageWithReplyChain).not.toHaveBeenCalled();
+    await handler(update);
+    expect(dispatchedTurn().msg.text).toBe(
+      "[Emoji reaction update: added custom emoji 5368324170671202286 by Bob (@bob_user) on message 100]",
+    );
   });
 
-  it("keeps a reaction on the runtime-bound global owner's queue", async () => {
-    const cfg = {
-      ...buildTelegramConfig(),
-      agents: { entries: { main: {}, research: {} } },
-      bindings: [{ agentId: "main", match: { channel: "telegram", accountId: "default" } }],
-    };
-    const binding = {
-      bindingId: "reaction-owner",
-      targetSessionKey: "global",
-      targetKind: "session" as const,
-      conversation: {
-        channel: "telegram",
-        accountId: "default",
-        conversationId: String(FORUM_CHAT_ID),
-      },
-      status: "active" as const,
-      boundAt: 1,
-      metadata: { agentId: "research" },
-    };
-    registerSessionBindingAdapter({
-      ...binding.conversation,
-      listBySession: () => [binding],
-      resolveByConversation: () => binding,
-    });
-    enqueueRoutedSystemEvent.mockImplementation(enqueueActualSystemEvent);
-    await registerHandler(cfg)(forumReactionContext({ isForum: false }));
-    expect(peekSystemEventEntries("agent:research:global")).toEqual([reactionEvent()]);
-    expect(peekSystemEventEntries("agent:main:global")).toEqual([]);
+  it("keeps repeated reactions on the same message distinct by update ID", async () => {
+    const handler = registerHandler(buildTelegramConfig());
+    await handler(privateReaction({ updateId: 901 }));
+    await handler(privateReaction({ updateId: 902 }));
+    expect(
+      processMessageWithReplyChain.mock.calls.map(([turn]) => turn.options.messageIdOverride),
+    ).toEqual(["901", "902"]);
+  });
+
+  it("includes the sender in the fallback identity when there is no update ID", async () => {
+    await registerHandler(buildTelegramConfig())({ ...privateReaction(), update: {} });
+    expect(dispatchedTurn().options.messageIdOverride).toBe("reaction:100:10");
   });
 
   it.each(["forum", "direct-messages"] as const)(
-    "routes a recovered %s topic through its configured agent",
+    "dispatches the reaction with the recovered %s thread",
     async (scope) => {
       const isDirectMessages = scope === "direct-messages";
-      const agentId = isDirectMessages ? "direct-topic-agent" : "topicbot";
       cacheThread(scope);
-      await registerHandler(
-        buildTelegramConfig({
-          topics: { [String(FORUM_TOPIC_ID)]: { enabled: true, agentId } },
-        }),
-      )(forumReactionContext({ isForum: !isDirectMessages, isDirectMessages }));
-      expectRoutedTo(agentId);
-      if (isDirectMessages) {
-        expectRoutedTo(`telegram:group:${FORUM_CHAT_ID}:direct-topic:${FORUM_TOPIC_ID}`);
-      }
+      await registerHandler(buildTelegramConfig())(
+        forumReactionContext({ isForum: !isDirectMessages, isDirectMessages }),
+      );
+      expect(dispatchedTurn().options.threadSpec).toEqual({ scope, id: FORUM_TOPIC_ID });
     },
   );
 
@@ -372,7 +320,7 @@ describe("registerTelegramReactionHandler forum topic recovery", () => {
         topics: { "1": { enabled: true }, [String(FORUM_TOPIC_ID)]: { enabled: false } },
       }),
     )(forumReactionContext());
-    expect(enqueueRoutedSystemEvent).not.toHaveBeenCalled();
+    expect(processMessageWithReplyChain).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -392,7 +340,7 @@ describe("registerTelegramReactionHandler forum topic recovery", () => {
           isDirectMessages: scope === "direct-messages",
         }),
       );
-      expect(enqueueRoutedSystemEvent).not.toHaveBeenCalled();
+      expect(processMessageWithReplyChain).not.toHaveBeenCalled();
       expect(runtimeLog).toHaveBeenCalledTimes(1);
       const logged = String(runtimeLog.mock.calls[0]?.[0] ?? "");
       expect(logged).toContain("thread-context-unavailable");
@@ -404,26 +352,27 @@ describe("registerTelegramReactionHandler forum topic recovery", () => {
   );
 
   it.each([
-    [true, true, true, "topicbot", ":thread:5678:77"],
-    [false, true, true, "topicbot", ""],
-    [true, false, true, undefined, ""],
-    [undefined, true, true, undefined, ""],
-    [undefined, true, false, "main", ""],
+    [true, true, true, true],
+    [false, true, true, true],
+    [true, false, true, false],
+    [undefined, true, true, false],
+    [undefined, true, false, true],
   ] as const)(
     "routes private reactions with cached topic=%s, enabled=%s, required=%s",
-    async (isTopicMessage, topicEnabled, requireTopic, agent, suffix) => {
+    async (isTopicMessage, topicEnabled, requireTopic, admitted) => {
       if (isTopicMessage !== undefined) {
         cacheThread("dm", isTopicMessage);
       }
-      enqueueRoutedSystemEvent.mockImplementation(enqueueActualSystemEvent);
       await registerHandler(buildPrivateTopicConfig({ topicEnabled, requireTopic }))(
         privateTopicReaction(),
       );
-      expect(enqueueRoutedSystemEvent).toHaveBeenCalledTimes(agent ? 1 : 0);
-      if (agent) {
-        expect(peekSystemEventEntries(`agent:${agent}:telegram:direct:5678${suffix}`)).toEqual([
-          privateTopicEvent(),
-        ]);
+      expect(processMessageWithReplyChain).toHaveBeenCalledTimes(admitted ? 1 : 0);
+      if (admitted) {
+        const turn = dispatchedTurn();
+        expect(turn.options.threadSpec?.id).toBe(
+          isTopicMessage === undefined ? undefined : FORUM_TOPIC_ID,
+        );
+        expect(turn.msg.is_topic_message).toBe(isTopicMessage || undefined);
       }
       if (isTopicMessage !== undefined && topicEnabled) {
         expect(resolveCachedMessageThreadSpec).toHaveBeenCalledWith({
@@ -436,23 +385,20 @@ describe("registerTelegramReactionHandler forum topic recovery", () => {
 
   it("rechecks DM access after the private-topic message was cached", async () => {
     cacheThread("dm", true);
-    enqueueRoutedSystemEvent.mockImplementation(enqueueActualSystemEvent);
     await registerHandler(
       buildPrivateTopicConfig({
         direct: { dmPolicy: "allowlist", allowFrom: ["5678"] },
       }),
     )(privateTopicReaction());
-    expect(peekSystemEventEntries("agent:topicbot:telegram:direct:5678:thread:5678:77")).toEqual([
-      privateTopicEvent(),
-    ]);
+    expect(dispatchedTurn().msg.from?.id).toBe(5678);
 
-    enqueueRoutedSystemEvent.mockClear();
+    processMessageWithReplyChain.mockClear();
     await registerHandler(
       buildPrivateTopicConfig({
         direct: { dmPolicy: "allowlist", allowFrom: ["9999"] },
       }),
     )(privateTopicReaction());
-    expect(enqueueRoutedSystemEvent).not.toHaveBeenCalled();
+    expect(processMessageWithReplyChain).not.toHaveBeenCalled();
   });
 
   it.each([false, true])(
@@ -464,12 +410,12 @@ describe("registerTelegramReactionHandler forum topic recovery", () => {
       const delivery = handler(forumReactionContext({ isForum: false }));
       try {
         await Promise.resolve();
-        expect(enqueueRoutedSystemEvent).not.toHaveBeenCalled();
+        expect(processMessageWithReplyChain).not.toHaveBeenCalled();
       } finally {
         lookup.resolve(sentByBot);
         await delivery;
       }
-      expect(enqueueRoutedSystemEvent).toHaveBeenCalledTimes(sentByBot ? 1 : 0);
+      expect(processMessageWithReplyChain).toHaveBeenCalledTimes(sentByBot ? 1 : 0);
     },
   );
 });
